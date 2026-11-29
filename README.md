@@ -11,6 +11,7 @@ WIP mod forum discussion: https://forum.minetest.net/viewtopic.php?f=9&t=20081
 - [Appearance](#appearance)
 - [Pad types](#pad-types)
 - [Pad interaction](#pad-interaction)
+- [Access list](#access-list)
 - [Closest pad waypoint](#closest-pad-waypoint)
 - [Pad admin](#pad-admin)
 - [Screenshots](#screenshots)
@@ -56,6 +57,18 @@ A pad can be edited and destroyed only by its owner or by an admin.
 - right click a pad edit its name/type and to access the Networks
 - select a pad from a list and hit "Teleport", or doubleclick on the list item
 - delete any remote pad by selecting it on the Local Network list and clicking "Delete"
+
+## Access list
+
+Every pad can have its own list of players who are allowed to use it. Click "Access" in the pad's dialog and enter player names, one per line or separated by commas.
+
+- the list is empty (default): the pad type decides who has access, as described above
+- the list has names: only these players can open the pad, see it in the lists and teleport to it, whatever the pad type
+  - a `Private` pad can be shared with a few friends this way
+  - a `Public` or `Global` pad can be limited to a few players this way
+- the owner and players with the `tpad_admin` privilege always have access
+- in the owner's list a limited pad shows the number of players, e.g. `home (0,5,0) private (2 allowed)`
+- the list is checked again when a player teleports, so taking a name off the list works right away
 
 ## Closest pad waypoint
 

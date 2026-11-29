@@ -112,6 +112,63 @@ end
 dofile(tpad.mod_path .. "/storage.lua")
 
 -- ========================================================================
+-- per-pad access lists
+-- ========================================================================
+
+-- maximum length of a player name in Luanti
+local MAX_PLAYERNAME_LENGTH = 20
+
+-- turns free text (names separated by spaces, commas, semicolons or newlines)
+-- into a sorted list of unique, valid player names; the owner is left out
+-- because the owner always has access anyway
+function tpad.parse_player_list(text, ownername)
+	local result = {}
+	local seen = {}
+	local invalid = {}
+	local lower_owner = ownername and ownername:lower() or nil
+	for name in tostring(text or ""):gmatch("[^%s,;]+") do
+		local lower = name:lower()
+		if #name > MAX_PLAYERNAME_LENGTH or not name:match("^[%w_%-]+$") then
+			table.insert(invalid, name)
+		elseif lower ~= lower_owner and not seen[lower] then
+			seen[lower] = true
+			table.insert(result, name)
+		end
+	end
+	table.sort(result, function(a, b) return a:lower() < b:lower() end)
+	return result, invalid
+end
+
+-- true if the pad has a non-empty list of allowed players
+function tpad.is_restricted(pad)
+	return type(pad.allowed) == "table" and #pad.allowed > 0
+end
+
+-- decides whether a player may see a pad, use it and teleport to it:
+-- - the owner and tpad_admin players always have access
+-- - if the pad has a list of allowed players, only those players have access
+--   (this works for every pad type, so a private pad can be shared with
+--   friends and a public/global pad can be limited to a few players)
+-- - without a list the pad type decides: private pads are owner-only,
+--   public and global pads are open to everybody
+function tpad.can_access(playername, pad)
+	if not pad or not playername or playername == "" then return false end
+	if playername == pad.owner or minetest.get_player_privs(playername).tpad_admin then
+		return true
+	end
+	if tpad.is_restricted(pad) then
+		local lower = playername:lower()
+		for _, allowed in ipairs(pad.allowed) do
+			if allowed:lower() == lower then
+				return true
+			end
+		end
+		return false
+	end
+	return pad.type ~= PRIVATE_PAD
+end
+
+-- ========================================================================
 -- load custom recipe
 -- ========================================================================
 
@@ -236,7 +293,8 @@ function tpad.max_global_pads_reached(playername)
 	return count >= tpad.get_max_global_pads()
 end
 
-function submit.global_helper()
+-- viewername: only list global pads this player has access to
+function submit.global_helper(viewername)
 	local allpads = tpad._get_all_pads()
 	local result = {
 		by_name = {},
@@ -246,25 +304,28 @@ function submit.global_helper()
 		for strpos, pad in pairs(pads) do
 			if pad.type == GLOBAL_PAD then
 				pad = tpad.decorate_pad_data(strpos, pad, ownername)
-				table.insert(result.by_index, pad.global_fullname)
-				result.by_name[pad.global_fullname] = pad
+				if tpad.can_access(viewername, pad) then
+					table.insert(result.by_index, pad.global_fullname)
+					result.by_name[pad.global_fullname] = pad
+				end
 			end
 		end
-	end	
+	end
 	table.sort(result.by_index)
 	return result
 end
 
-function submit.local_helper(ownername, omit_private_pads)
+-- viewername (optional): only list pads this player has access to;
+-- without it all pads of the owner are listed (used for counting)
+function submit.local_helper(ownername, viewername)
 	local pads = tpad._get_stored_pads(ownername)
 	local result = {
 		by_name = {},
 		by_index = {},
 	}
 	for strpos, pad in pairs(pads) do
-		local skip = omit_private_pads and pad.type == PRIVATE_PAD
-		if not skip then
-			pad = tpad.decorate_pad_data(strpos, pad, ownername)
+		pad = tpad.decorate_pad_data(strpos, pad, ownername)
+		if not viewername or tpad.can_access(viewername, pad) then
 			table.insert(result.by_index, pad.local_fullname)
 			result.by_name[pad.local_fullname] = pad
 		end
@@ -298,6 +359,17 @@ function submit.teleport(form)
 	end
 	if not pad then
 		notify.err(form.playername, "Error! Missing pad data!")
+		return
+	end
+	-- check again with fresh data: the pad may have been removed or its
+	-- access settings may have changed since the list was shown
+	local target = tpad.get_pad_data(pad.pos)
+	if not target then
+		notify.warn(form.playername, "This pad doesn't exist anymore")
+		return
+	end
+	if not tpad.can_access(form.playername, target) then
+		notify.warn(form.playername, "You are not allowed to teleport to this pad")
 		return
 	end
 	local player = minetest.get_player_by_name(form.playername)
@@ -350,7 +422,7 @@ function submit.global(form)
 		form.formname = "tpad.forms.global_network"
 	end
 	
-	form.globalnet = submit.global_helper()
+	form.globalnet = submit.global_helper(form.playername)
 
 	local last_index = last_selected_global_index[form.playername]
 	local pads_listbox = form.state:get("pads_listbox")
@@ -423,6 +495,52 @@ function submit.delete(form)
 	end)
 end
 
+function submit.access(form)
+	minetest.after(0, function()
+		if form.playername ~= form.ownername and not minetest.get_player_privs(form.playername).tpad_admin then
+			notify.warn(form.playername, "The selected pad doesn't belong to you")
+			return
+		end
+		local pad = tpad.get_pad_data(form.clicked_pos)
+		if not pad then
+			notify.err(form.playername, "Error! Missing pad data!")
+			return
+		end
+
+		local function reshow_main()
+			minetest.after(0, function()
+				local player = minetest.get_player_by_name(form.playername)
+				if player then
+					tpad.on_rightclick(form.clicked_pos, form.node, player)
+				end
+			end)
+		end
+
+		local access_state = tpad.forms.access:show(form.playername)
+		access_state:get("padname_label"):setText(
+			"Pad " .. YELLOW_ESCAPE .. pad.local_fullname ..
+			WHITE_ESCAPE .. " by " ..
+			OWNER_ESCAPE_COLOR .. form.ownername
+		)
+		local allowed_field = access_state:get("allowed_field")
+		allowed_field:setText(table.concat(pad.allowed, "\n"))
+
+		access_state:get("save_button"):onClick(function()
+			local allowed, invalid = tpad.parse_player_list(allowed_field:getText(), form.ownername)
+			tpad.set_pad_allowed(form.clicked_pos, allowed)
+			if #invalid > 0 then
+				notify.warn(form.playername, "Ignored invalid names: " .. table.concat(invalid, ", "))
+			elseif #allowed > 0 then
+				notify(form.playername, "Access limited to " .. #allowed .. " player(s)")
+			else
+				notify(form.playername, "Access list cleared, the pad type decides who can use it")
+			end
+			reshow_main()
+		end)
+		access_state:get("back_button"):onClick(reshow_main)
+	end)
+end
+
 function tpad.on_rightclick(clicked_pos, node, clicker)
 	local playername = clicker:get_player_name()
 	local clicked_meta = minetest.get_meta(clicked_pos)
@@ -441,8 +559,9 @@ function tpad.on_rightclick(clicked_pos, node, clicker)
 	form.ownername = ownername
 	form.clicked_pos = clicked_pos
 	form.node = node
-	form.omit_private_pads = false
-	
+	-- visitors only get to see the pads they have access to
+	form.viewername = nil
+
 	last_clicked_pos[playername] = clicked_pos;
 	if ownername == playername or minetest.get_player_privs(playername).tpad_admin then
 		form.formname = "tpad.forms.main_owner"
@@ -453,18 +572,23 @@ function tpad.on_rightclick(clicked_pos, node, clicker)
 		padname_field:onKeyEnter(function() submit.save(form) end)
 		form.state:get("save_button"):onClick(function() submit.save(form) end)
 		form.state:get("delete_button"):onClick(function() submit.delete(form) end)
+		form.state:get("access_button"):onClick(function() submit.access(form) end)
 		form.state:get("padtype_dropdown"):setSelectedItem(padtype_flag_to_string[pad.type])
-	elseif pad.type == PRIVATE_PAD then
-		notify.warn(playername, "This pad is private")
+	elseif not tpad.can_access(playername, pad) then
+		if tpad.is_restricted(pad) then
+			notify.warn(playername, "You are not allowed to use this pad")
+		else
+			notify.warn(playername, "This pad is private")
+		end
 		return
 	else
-		form.omit_private_pads = true
+		form.viewername = playername
 		form.formname = "tpad.forms.main_visitor"
 		form.state = tpad.forms.main_visitor:show(playername)
 		form.state:get("visitor_label"):setText("Pad \"" .. pad.name .. "\", owned by " .. OWNER_ESCAPE_COLOR .. ownername)
 	end
 
-	form.localnet = submit.local_helper(ownername, form.omit_private_pads)
+	form.localnet = submit.local_helper(ownername, form.viewername)
 	
 	local last_click_key = playername .. ":" .. ownername
 	local last_index = last_selected_index[last_click_key]
@@ -534,10 +658,13 @@ tpad.forms.main_owner = smartfs.create("tpad.forms.main_owner", function(state)
 	local save_button = state:button(6.5, 0.7, 1.5, 0, "save_button", "Save")
 	save_button:setClose(true)
 
-	local padtype_dropdown = state:dropdown(0.2, 1.2, 6.4, 0, "padtype_dropdown")
+	local padtype_dropdown = state:dropdown(0.2, 1.2, 6.2, 0, "padtype_dropdown")
 	padtype_dropdown:addItem(PRIVATE_PAD_STRING)
 	padtype_dropdown:addItem(PUBLIC_PAD_STRING)
 	padtype_dropdown:addItem(GLOBAL_PAD_STRING)
+
+	local access_button = state:button(6.5, 1.5, 1.5, 0, "access_button", "Access")
+	access_button:setClose(true)
 
 	local delete_button = state:button(4.4, 7, 1.5, 0, "delete_button", "Delete")
 
@@ -557,6 +684,19 @@ tpad.forms.confirm_pad_deletion = smartfs.create("tpad.forms.confirm_pad_deletio
 	state:label(0, 1, "outro_label", "(you will not get the pad back)")
 	state:button(0, 2.2, 2, 0, "confirm_button", "Yes, delete it")
 	state:button(6, 2.2, 2, 0, "deny_button", "No, keep it")
+end)
+
+tpad.forms.access = smartfs.create("tpad.forms.access", function(state)
+	state:size(8, 8)
+	state:label(0.2, 0.2, "title_label", "Who can use this pad and teleport to it?")
+	state:label(0.2, 0.7, "padname_label", "")
+	state:textarea(0.5, 1.8, 7.3, 4.2, "allowed_field", "Allowed players (one per line, or separated by commas)")
+	state:label(0.2, 5.9, "hint1_label", "Empty list: the pad type decides who has access.")
+	state:label(0.2, 6.3, "hint2_label", "The owner and admins always have access.")
+	local save_button = state:button(0.2, 7, 1.5, 0, "save_button", "Save")
+	save_button:setClose(true)
+	local back_button = state:button(6.5, 7, 1.5, 0, "back_button", "Back")
+	back_button:setClose(true)
 end)
 
 tpad.forms.global_network = smartfs.create("tpad.forms.global_network", function(state)
@@ -602,7 +742,9 @@ function tpad.decorate_pad_data(pos, pad, ownername)
 	pad.owner = ownername
 	pad.name = pad.name or ""
 	pad.type = pad.type or PUBLIC_PAD
-	pad.local_fullname = pad.name .. " " .. pad.strpos .. " " .. short_padtype_string[pad.type]
+	pad.allowed = type(pad.allowed) == "table" and pad.allowed or {}
+	local restricted = #pad.allowed > 0 and (" (" .. #pad.allowed .. " allowed)") or ""
+	pad.local_fullname = pad.name .. " " .. pad.strpos .. " " .. short_padtype_string[pad.type] .. restricted
 	pad.global_fullname = "[" .. ownername .. "] " .. pad.name .. " " .. pad.strpos
 	return pad
 end
@@ -630,6 +772,24 @@ function tpad.set_pad_data(pos, padname, padtype)
 	pad.type = padtype_string_to_flag[padtype]
 	pads[strpos] = pad
 	tpad._set_stored_pads(ownername, pads)
+end
+
+-- stores the list of players allowed to use the pad (empty list = no restriction)
+function tpad.set_pad_allowed(pos, allowed)
+	local meta = minetest.get_meta(pos)
+	local ownername = meta:get_string("owner")
+	local pads = tpad._get_stored_pads(ownername)
+	local strpos = minetest.pos_to_string(pos)
+	local pad = pads[strpos]
+	if not pad then return false end
+	if type(allowed) == "table" and #allowed > 0 then
+		pad.allowed = allowed
+	else
+		pad.allowed = nil
+	end
+	pads[strpos] = pad
+	tpad._set_stored_pads(ownername, pads)
+	return true
 end
 
 function tpad.del_pad(ownername, pos)
